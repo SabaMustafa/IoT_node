@@ -106,7 +106,7 @@ upload, a `403` or `507` on that recording means the same thing.
 
 ### 5. `POST /api/v1/hives/<id>/health`: health report
 
-Every `flask.health_interval_s` (5 minutes), not queued: only the latest one
+Every `flask.health_interval_s` (15 minutes), not queued: only the latest one
 matters. The dashboard's Pi health card turns it into warnings.
 
 ```json
