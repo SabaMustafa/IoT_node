@@ -3,6 +3,7 @@
 How the Pi sends its data to the Flask server on the Windows PC, and what the
 server needs for that to work. Hand this file to whoever (or whichever Claude)
 is working on the Flask side; it is the whole contract.
+The plain-English guide, with setup steps, is [FLASK-LINK-MANUAL.md](FLASK-LINK-MANUAL.md).
 
 ```
  Raspberry Pi (bee-node)                         Windows PC (Queen Bee Watch, run.py :5000)

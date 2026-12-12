@@ -26,6 +26,9 @@ change anything.
 - [docs/MANUAL.md](docs/MANUAL.md) — the user manual: every command, starting and stopping, the terminal itself (also on the drive at
   `IoT/releases/README.md`)
 - [docs/OPERATING.md](docs/OPERATING.md) — running it day to day
+- [docs/FLASK-LINK-MANUAL.md](docs/FLASK-LINK-MANUAL.md) — the link to the Queen Bee Watch
+  Flask app: where recordings are stored, health checks, and setting it up
+  again on a new Pi or laptop
 - [docs/GOOGLE-DRIVE-SETUP.md](docs/GOOGLE-DRIVE-SETUP.md) — moving the node to a
   different Google account: creating the OAuth client ID and secret, and
   swapping rclone's credentials over
