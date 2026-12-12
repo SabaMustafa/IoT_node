@@ -32,7 +32,7 @@ Drive uploads carry on exactly as before. Flask is a second destination.
 * **Ordering.** Readings always go before audio, so a slow 10 MB upload never
   delays the live numbers.
 
-## The three endpoints
+## The endpoints
 
 All need the header `X-API-Key: <DEFAULT_HIVE_API_KEY>`. Times are UTC ISO 8601
 with a `Z`.
@@ -95,6 +95,38 @@ X-Recorded-At: 2026-10-24T23:52:15Z
 Answer `201` when saved, or `200` (or `409`) when that file is already there at
 that size. A 5-minute 16 kHz recording is about 9.2 MB.
 
+### 4. `GET /api/v1/hives/<id>/settings`: the recordings switch
+
+Before each audio pass the Pi asks this, with its key. If the answer has
+`"recordings_enabled": false` or `"storage_full": true`, no recording is sent,
+and none is kept on the card for the laptop: they still go to Drive and are
+cleaned up as usual. Readings and analysis carry on. A server without this
+route (404) takes everything. If the switch flips between the check and an
+upload, a `403` or `507` on that recording means the same thing.
+
+### 5. `POST /api/v1/hives/<id>/health`: health report
+
+Every `flask.health_interval_s` (5 minutes), not queued: only the latest one
+matters. The dashboard's Pi health card turns it into warnings.
+
+```json
+{"reported_at": "2026-12-12T04:23:34Z", "device_id": "pi5-node-01",
+ "software": "iot-node 0.2.1", "uptime_s": 107121, "node_uptime_s": 3600,
+ "disk": {"free_gb": 22.4, "total_gb": 62.3, "free_pct": 36.0},
+ "wifi": {"ssid": "AUTwifi", "signal_dbm": -70, "quality_pct": 57},
+ "cpu_temp_c": 47.4,
+ "drive": {"enabled": true, "pending": 12, "failed": 0, "interval_hours": 6,
+           "last_upload_utc": "2026-12-12T03:00:11Z", "last_error": null, "online": true},
+ "laptop_queue": {"readings": 0, "analysis": 0, "recordings": 1},
+ "recordings_to_laptop": "on",
+ "sensors": {"available": true, "last_sample_utc": "2026-12-12T04:23:02Z", "error": ""},
+ "recording_now": false, "samples_today": 341, "recordings_today": 83}
+```
+
+`recordings_to_laptop` is `on`, `off` (turned off on the Pi), `off on the
+dashboard` or `laptop storage full`. A server without this route (404) is
+skipped quietly.
+
 ### How the Pi reads the answer
 
 | Status | Pi does |
@@ -102,7 +134,8 @@ that size. A 5-minute 16 kHz recording is about 9.2 MB.
 | 2xx | marks sent |
 | 400, 413, 422 | marks that row/file rejected and moves on |
 | 404 | logs once that the endpoint is missing; keeps that kind queued, still sends the others |
-| 401, 403 | stops the pass: the API key is wrong |
+| 401, 403 | stops the pass: the API key is wrong (except 403 on a recording: see 4) |
+| 507 on a recording | the laptop's recordings storage is full: see 4 |
 | 5xx, timeout, no connection | stops the pass, retries in 30 s |
 
 So the Pi also works against an older server: readings flow, and analysis and

@@ -29,6 +29,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import __version__
 from .analysis import AnalysisError, analyse_wav, analysis_columns, tail_level_dbfs
 from .audio import AudioIngest, find_audiomoth_mounts, parse_audiomoth_config
 from .audio.recorder import (
@@ -47,6 +48,7 @@ from .cloud.uploader import Uploader
 from .config import Config, load_config
 from .csv_log import AnalysisCsvWriter, MasterLog
 from .health import HealthMonitor, SystemdNotifier
+from .health_report import cpu_temp_c, disk_usage, system_uptime_s, wifi_status
 from .logging_setup import setup_logging
 from .remote_config import RemoteConfig
 from .sensors.manager import SensorManager
@@ -109,6 +111,8 @@ class Node:
         self._last_upload = 0.0
         self._analysed: list[float] = []
         self._recording_started = 0.0
+        self._last_sample_utc: str | None = None
+        self._last_health = 0.0  # monotonic; 0 sends the first report on the first pass
 
     # Built lazily so a credential problem cannot stop the sensors from running.
     @property
@@ -229,6 +233,7 @@ class Node:
             return
         record = self.sensors.sample()
         self.sensors.write(record)
+        self._last_sample_utc = record.get("ts")
         if self.forwarder is not None:
             self.forwarder.enqueue_reading(record)
         # Record what the day was configured to do, not only what happened, so
@@ -578,10 +583,64 @@ class Node:
         """One pass to the Flask server. Runs off the main loop; must never raise into it."""
         try:
             self.forwarder.run_once()  # type: ignore[union-attr]
+            self._send_health_if_due()
         except Exception:
             log.exception("flask pass failed")
         finally:
             self._forwarding.clear()
+
+    def _send_health_if_due(self) -> None:
+        interval = self.cfg.flask.health_interval_s
+        if self.forwarder is None or interval <= 0:
+            return
+        now = time.monotonic()
+        if self._last_health and now - self._last_health < interval:
+            return
+        # Counted as sent even if it failed: an unreachable server is retried
+        # at the next interval, not every 30 seconds.
+        self._last_health = now
+        self.forwarder.send_health(self.health_report())
+
+    def health_report(self) -> dict:
+        """What the dashboard's Pi health card shows. See health_report.py."""
+        counts = self.store.counts()
+        last_ok = self.store.last_upload_ok()
+        row = self.master.read().get(self.today, {})
+        status = self.status.status
+        return {
+            "reported_at": _utc_now(),
+            "device_id": self.cfg.device.id,
+            "software": f"iot-node {__version__}",
+            "uptime_s": system_uptime_s(),
+            "node_uptime_s": round(self.health.uptime_s),
+            "disk": disk_usage(self.cfg.spool_dir),
+            "wifi": wifi_status(),
+            "cpu_temp_c": cpu_temp_c(),
+            "drive": {
+                "enabled": self.cfg.upload.enabled,
+                "pending": int(counts.get("pending", 0)) + int(counts.get("failed", 0)),
+                "failed": int(counts.get("failed", 0)),
+                "last_upload_utc": (
+                    datetime.fromtimestamp(last_ok, UTC).isoformat(timespec="seconds")
+                    .replace("+00:00", "Z") if last_ok else None
+                ),
+                # The useful part of an rclone error is at the end.
+                "last_error": (self.store.last_upload_error() or "")[-240:] or None,
+                "online": self._sync.online if self._sync is not None else None,
+                # So the dashboard knows how long a quiet spell is normal.
+                "interval_hours": self.settings.upload_interval_hours,
+            },
+            "laptop_queue": self.forwarder.queue_summary() if self.forwarder else None,
+            "recordings_to_laptop": self.forwarder.recordings_state() if self.forwarder else None,
+            "sensors": {
+                "available": self.sensors.available,
+                "last_sample_utc": self._last_sample_utc,
+                "error": status.sensor_error,
+            },
+            "recording_now": self._recording.is_set(),
+            "samples_today": int(float(row.get("sensor_samples") or 0)),
+            "recordings_today": int(float(row.get("audio_files") or 0)),
+        }
 
     def task_status(self) -> None:
         """Publish the snapshot the dashboard renders, and pet the watchdog."""

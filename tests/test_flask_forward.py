@@ -100,7 +100,8 @@ def test_backfill_does_not_resend_a_reading_already_sent_live(flask_cfg):
     )
     forwarder.run_once()
 
-    second = session.calls[1]["json"]["readings"]
+    posts = [c for c in session.calls if c["url"].endswith("/readings")]
+    second = posts[1]["json"]["readings"]
     assert [r["recorded_at"] for r in second] == ["2026-10-25T00:01:00Z"]
     assert second[0]["voc_raw"] == 30000 and isinstance(second[0]["voc_raw"], int)
 
@@ -115,6 +116,8 @@ def test_unchanged_csv_is_not_reread(flask_cfg):
 
 def test_one_bad_reading_does_not_block_the_batch(flask_cfg):
     def handler(method, url, call):
+        if method == "GET":
+            return FakeResponse(200)
         bad = any(r["temperature_c"] > 85 for r in call["json"]["readings"])
         return FakeResponse(400, {"error": "out of range"}) if bad else FakeResponse(201)
 
@@ -243,3 +246,112 @@ def test_a_recording_that_vanishes_mid_pass_is_skipped(flask_cfg, monkeypatch):
     assert [c["url"].rsplit("/", 1)[1] for c in session.calls if c["method"] == "PUT"] == [
         "20261025_130000.WAV"
     ]
+
+
+# --- the server's recordings switch ------------------------------------------
+
+
+def settings_handler(settings: dict, put_status: int = 201):
+    def handler(method, url, call):
+        if url.endswith("/settings"):
+            return FakeResponse(200, settings)
+        if method == "PUT":
+            return FakeResponse(put_status, {"error": "no"})
+        return FakeResponse(201)
+
+    return handler
+
+
+def test_switched_off_recordings_are_not_sent_or_kept(flask_cfg):
+    wav = flask_cfg.spool_dir / "audio" / "20261025_125215.WAV"
+    wav.write_bytes(b"RIFF....WAVE")
+    forwarder, session = make(flask_cfg, settings_handler({"recordings_enabled": False}))
+    forwarder.enqueue_reading(record("2026-10-25T00:00:00Z", temperature_c=20.0))
+
+    sent = forwarder.run_once()
+
+    assert sent["reading"] == 1  # readings are unaffected
+    assert not [c for c in session.calls if c["method"] == "PUT"]
+    assert forwarder.recordings_state() == "off on the dashboard"
+    assert not forwarder.holds(wav)  # Drive housekeeping may delete it
+
+
+def test_full_laptop_storage_pauses_recordings(flask_cfg):
+    wav = flask_cfg.spool_dir / "audio" / "20261025_125215.WAV"
+    wav.write_bytes(b"RIFF....WAVE")
+    forwarder, session = make(flask_cfg, settings_handler({"storage_full": True}))
+    forwarder.run_once()
+    assert forwarder.recordings_state() == "laptop storage full"
+    assert not forwarder.holds(wav)
+
+
+def test_recordings_resume_when_switched_back_on(flask_cfg):
+    wav = flask_cfg.spool_dir / "audio" / "20261025_125215.WAV"
+    wav.write_bytes(b"RIFF....WAVE")
+    forwarder, session = make(flask_cfg, settings_handler({"recordings_enabled": False}))
+    forwarder.run_once()
+
+    session.handler = settings_handler({"recordings_enabled": True})
+    sent = forwarder.run_once()
+    assert sent["audio"] == 1 and forwarder.recordings_state() == "on"
+
+
+def test_a_403_on_a_recording_pauses_audio_and_does_not_stop_the_pass(flask_cfg):
+    # The switch flipped between the /settings check and the upload.
+    (flask_cfg.spool_dir / "audio" / "20261025_125215.WAV").write_bytes(b"RIFF")
+    forwarder, _ = make(flask_cfg, settings_handler({}, put_status=403))
+    forwarder.enqueue_reading(record("2026-10-25T00:00:00Z", temperature_c=20.0))
+
+    assert forwarder.run_once()["reading"] == 1
+    assert forwarder.recordings_state() == "off on the dashboard"
+    assert forwarder.online is True
+
+
+def test_a_507_on_a_recording_means_storage_full(flask_cfg):
+    (flask_cfg.spool_dir / "audio" / "20261025_125215.WAV").write_bytes(b"RIFF")
+    forwarder, _ = make(flask_cfg, settings_handler({}, put_status=507))
+    forwarder.run_once()
+    assert forwarder.recordings_state() == "laptop storage full"
+
+
+def test_settings_refusing_the_key_stops_the_pass(flask_cfg):
+    (flask_cfg.spool_dir / "audio" / "20261025_125215.WAV").write_bytes(b"RIFF")
+    forwarder, session = make(
+        flask_cfg,
+        lambda m, u, c: FakeResponse(401) if u.endswith("/settings") else FakeResponse(201),
+    )
+    forwarder.run_once()
+    assert not [c for c in session.calls if c["method"] == "PUT"]
+    assert forwarder.recordings_state() == "on"  # not a pause: a misconfiguration
+
+
+# --- health reports ----------------------------------------------------------
+
+
+def test_health_report_is_posted_with_the_key(flask_cfg):
+    forwarder, session = make(flask_cfg)
+    assert forwarder.send_health({"disk": {"free_pct": 40.0}})
+    call = session.calls[0]
+    assert call["url"] == "http://pc:5000/api/v1/hives/1/health"
+    assert call["headers"]["X-API-Key"] == "hive-key"
+    assert call["json"] == {"disk": {"free_pct": 40.0}}
+
+
+def test_health_report_to_an_older_server_is_skipped_quietly(flask_cfg):
+    forwarder, _ = make(flask_cfg, lambda m, u, c: FakeResponse(404))
+    assert forwarder.send_health({"x": 1}) is False
+
+
+def test_health_report_to_an_unreachable_server_does_not_raise(flask_cfg):
+    def handler(method, url, call):
+        raise requests.ConnectionError("down")
+
+    forwarder, _ = make(flask_cfg, handler)
+    assert forwarder.send_health({"x": 1}) is False
+
+
+def test_queue_summary_counts_what_is_waiting(flask_cfg):
+    (flask_cfg.spool_dir / "audio" / "20261025_125215.WAV").write_bytes(b"RIFF")
+    forwarder, _ = make(flask_cfg, lambda m, u, c: FakeResponse(503))
+    forwarder.enqueue_reading(record("2026-10-25T00:00:00Z", temperature_c=20.0))
+    assert forwarder.queue_summary() == {"readings": 1, "analysis": 0, "recordings": 1}

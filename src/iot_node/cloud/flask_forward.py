@@ -13,6 +13,7 @@ Three kinds of thing go across:
     readings   POST /api/v1/hives/<id>/readings                (exists on Flask)
     analysis   POST /api/v1/hives/<id>/audio-analysis          (to be added)
     audio      PUT  /api/v1/hives/<id>/recordings/<filename>   (to be added)
+    health     POST /api/v1/hives/<id>/health                  (optional)
 
 Readings and analysis rows reach the outbox two ways: live, as each one is
 produced, and from a scan of the CSVs still on the card, which is the backfill.
@@ -21,7 +22,10 @@ recording's filename), so a row seen live and found again in a CSV goes once.
 
 Recordings are not copied into the outbox; they are sent from the spool. The
 Drive uploader deletes audio once it lands on Drive, so it asks :meth:`holds`
-before deleting, and keeps any recording Flask has not had yet.
+before deleting, and keeps any recording Flask has not had yet. The server can
+turn recordings off (a dashboard switch) or run out of room for them; it says
+so in GET /settings, which is asked before each audio pass, and while it lasts
+nothing is held, because the server does not want what would be kept.
 
 The contract with the server is written up in docs/FLASK-API.md.
 """
@@ -78,6 +82,11 @@ CREATE TABLE IF NOT EXISTS recordings (
     sent_at     REAL
 );
 
+CREATE TABLE IF NOT EXISTS server_state (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scanned (
     path        TEXT PRIMARY KEY,
     size        INTEGER NOT NULL
@@ -112,6 +121,10 @@ class FlaskUnavailable(Exception):
 
     Ends the pass. Everything still queued is retried on the next one.
     """
+
+
+class _AudioPaused(Exception):
+    """The server is not taking recordings now: switched off, or out of room."""
 
 
 class _MissingEndpoint(Exception):
@@ -302,7 +315,10 @@ class FlaskForwarder:
                     continue
             if self.fc.send_audio:
                 try:
+                    self._check_audio_wanted()
                     sent["audio"] = self._send_recordings()
+                except _AudioPaused as exc:
+                    self._set_audio_paused(str(exc))
                 except _MissingEndpoint:
                     pass
         except FlaskUnavailable as exc:
@@ -399,6 +415,124 @@ class FlaskForwarder:
             log.info("flask: sent %s (%.1f MiB)", path.name, size / 1048576)
         return outcome
 
+    def _check_audio_wanted(self) -> None:
+        """Ask the server whether it wants recordings now; raise _AudioPaused if not.
+
+        Asked before every audio pass, so a 9 MB upload is never sent only to
+        be refused. A server without /settings predates the switch and takes
+        everything.
+        """
+        response = self._request("GET", f"{self.base}/settings")
+        status = response.status_code
+        if status == 404:
+            self._set_audio_paused(None)
+            return
+        if status in (401, 403):
+            raise FlaskUnavailable(
+                f"API key refused ({status}) — flask.api_key must match the server's "
+                "DEFAULT_HIVE_API_KEY"
+            )
+        if not 200 <= status < 300:
+            raise FlaskUnavailable(f"server error {status}: {_error_text(response)}")
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if body.get("recordings_enabled") is False:
+            raise _AudioPaused("off on the dashboard")
+        if body.get("storage_full"):
+            raise _AudioPaused("laptop storage full")
+        self._set_audio_paused(None)
+
+    @property
+    def audio_paused(self) -> str | None:
+        """Why the server is not taking recordings, or None if it is.
+
+        Read from the database rather than kept in memory, so `iot-node upload`
+        running in its own process sees it too before it deletes anything.
+        """
+        with self._lock:
+            row = self.db.execute(
+                "SELECT value FROM server_state WHERE key = 'audio_paused'"
+            ).fetchone()
+        return row["value"] if row else None
+
+    def _set_audio_paused(self, reason: str | None) -> None:
+        if reason == self.audio_paused:
+            return
+        with self._lock:
+            if reason is None:
+                self.db.execute("DELETE FROM server_state WHERE key = 'audio_paused'")
+            else:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO server_state (key, value) VALUES ('audio_paused', ?)",
+                    (reason,),
+                )
+            self.db.commit()
+        if reason is None:
+            log.info("flask: the server takes recordings again")
+        else:
+            log.warning(
+                "flask: the server is not taking recordings (%s) — they still go to Drive, "
+                "and are no longer kept on the card for the laptop", reason,
+            )
+
+    def send_health(self, report: dict[str, Any]) -> bool:
+        """POST one health report. Not queued: only the latest one matters."""
+        try:
+            response = self._request("POST", f"{self.base}/health", json=report)
+        except FlaskUnavailable:
+            return False
+        status = response.status_code
+        if 200 <= status < 300:
+            self._missing.discard("health")
+            return True
+        if status == 404:
+            if "health" not in self._missing:
+                self._missing.add("health")
+                log.info("flask has no /health for hive %d — health reports skipped",
+                         self.fc.hive_id)
+        else:
+            log.warning("flask refused the health report (%d): %s", status, _error_text(response))
+        return False
+
+    def queue_summary(self) -> dict[str, int]:
+        """What is still waiting for the server, for the health report."""
+        with self._lock:
+            rows = {
+                row["kind"]: row["n"]
+                for row in self.db.execute(
+                    "SELECT kind, COUNT(*) AS n FROM outbox WHERE status = ? GROUP BY kind",
+                    (PENDING,),
+                )
+            }
+            done = {
+                row["filename"]
+                for row in self.db.execute(
+                    "SELECT filename FROM recordings WHERE status != ?", (PENDING,)
+                )
+            }
+        directory = self.cfg.spool_dir / "audio"
+        waiting = 0
+        if self.fc.send_audio and directory.is_dir():
+            waiting = sum(
+                1 for p in directory.iterdir()
+                if p.suffix.lower() == ".wav" and p.name not in done
+            )
+        return {
+            "readings": rows.get(READING, 0),
+            "analysis": rows.get(ANALYSIS, 0),
+            "recordings": waiting,
+        }
+
+    def recordings_state(self) -> str:
+        """'on', 'off' (this node's setting), or why the server is not taking them."""
+        if not self.fc.send_audio:
+            return "off"
+        return self.audio_paused or "on"
+
     def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
         headers = {"X-API-Key": self.fc.api_key, **kwargs.pop("headers", {})}
         kwargs.setdefault("timeout", self.fc.timeout_s)
@@ -429,6 +563,14 @@ class FlaskForwarder:
                     endpoint, self.fc.hive_id,
                 )
             raise _MissingEndpoint(endpoint)
+        if endpoint == "recordings" and status in (403, 507):
+            # The key was already accepted for readings this pass, so on a
+            # recording these mean "switched off" and "out of room", not a
+            # bad key. /settings normally says so first; this covers a switch
+            # flipped between that check and the upload.
+            raise _AudioPaused(
+                "off on the dashboard" if status == 403 else "laptop storage full"
+            )
         if status in (401, 403):
             raise FlaskUnavailable(
                 f"API key refused ({status}) — flask.api_key must match the server's "
@@ -469,8 +611,11 @@ class FlaskForwarder:
 
         The Drive uploader asks this before deleting. A rejected recording is
         not held: the server has said no, and keeping it would fill the card.
+        Nor is anything held while the server is not taking recordings.
         """
         if not self.fc.send_audio or path.suffix.lower() != ".wav":
+            return False
+        if self.audio_paused:
             return False
         if path.parent != self.cfg.spool_dir / "audio":
             return False

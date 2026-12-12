@@ -111,6 +111,7 @@ flask:
   interval_s: 30 # how often the outbox is drained
   send_audio: true # recordings are held on the card until the server has them
   backfill: true # also send rows from the CSVs still on the card
+  health_interval_s: 300 # health report for the dashboard's Pi health card; 0 = off
 
 logging:
   level: INFO

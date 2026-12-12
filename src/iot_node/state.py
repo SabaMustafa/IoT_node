@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS uploads (
 );
 
 CREATE INDEX IF NOT EXISTS uploads_status ON uploads(status);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
+);
 """
 
 
@@ -145,13 +150,36 @@ class Store:
             )
 
     def mark_uploaded(self, spool_path: Path, remote_path: str) -> None:
+        now = time.time()
         with self._lock:
             self.db.execute(
                 "UPDATE uploads SET status = ?, remote_path = ?, uploaded_at = ?, last_error = NULL"
                 " WHERE spool_path = ?",
-                (UPLOADED, remote_path, time.time(), str(spool_path)),
+                (UPLOADED, remote_path, now, str(spool_path)),
+            )
+            # Kept apart from the rows: housekeeping forgets a row once its
+            # file is purged, and "when did an upload last work" must survive.
+            self.db.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_upload_ok', ?)",
+                (str(now),),
             )
             self.db.commit()
+
+    def last_upload_ok(self) -> float | None:
+        """Unix time of the last successful upload, or None if there never was one."""
+        with self._lock:
+            row = self.db.execute("SELECT value FROM meta WHERE key = 'last_upload_ok'").fetchone()
+        return float(row["value"]) if row else None
+
+    def last_upload_error(self) -> str | None:
+        """The error from the most-retried failing upload, if any is failing."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT last_error FROM uploads WHERE status = ? AND last_error IS NOT NULL"
+                " ORDER BY attempts DESC, created_at DESC LIMIT 1",
+                (FAILED,),
+            ).fetchone()
+        return row["last_error"] if row else None
 
     def mark_failed(self, spool_path: Path, error: str) -> None:
         with self._lock:

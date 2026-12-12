@@ -127,6 +127,7 @@ class FlaskConfig(BaseModel):
     audio_timeout_s: float = 600.0  # per recording
     send_audio: bool = True
     backfill: bool = True  # also send what is in the CSVs still on the card
+    health_interval_s: float = 300.0  # how often to send a health report; 0 = never
 
     @property
     def active(self) -> bool:
