@@ -1,0 +1,30 @@
+# Samson recorder: separate from iot-node.service; either can run without the other.
+#
+# Install:
+#   sudo cp ~/samson-recorder/samson-recorder.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now samson-recorder
+#
+# Remove:
+#   sudo systemctl disable --now samson-recorder
+#   sudo rm /etc/systemd/system/samson-recorder.service
+
+[Unit]
+Description=Samson microphone recorder (separate from iot-node)
+After=sound.target
+
+[Service]
+User=saba
+Group=audio
+ExecStart=/usr/bin/python3 /home/saba/samson-recorder/samson_rec.py run
+Restart=on-failure
+RestartSec=30
+# Let ffmpeg finish the file it is writing
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=20
+# Lower priority than iot-node, so it never slows the main recorder down
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
