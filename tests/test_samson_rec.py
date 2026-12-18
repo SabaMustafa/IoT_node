@@ -144,3 +144,71 @@ def test_storage_counts_every_file(tmp_path):
     (tmp_path / "a" / "one.flac").write_bytes(b"x" * 1000)
     (tmp_path / "two.flac").write_bytes(b"x" * 500)
     assert sr.folder_bytes(tmp_path) == 1500
+
+
+# --------------------------------------------------------------------------- upload
+
+
+def test_upload_settings_are_read(tmp_path):
+    ini = tmp_path / "samson.ini"
+    ini.write_text(
+        "[upload]\nenabled = yes\nremote = gdrive:\nfolder = /IoT/samson/\n"
+        "every_minutes = 30\ndelete_after_upload = yes\nbwlimit = 1M\n"
+    )
+    s = sr.load_settings(ini)
+    assert s.upload_enabled and s.delete_after_upload
+    assert (s.remote, s.remote_folder) == ("gdrive", "IoT/samson")
+    assert s.upload_every_minutes == 30 and s.bwlimit == "1M"
+
+
+def test_upload_is_off_without_an_upload_section(tmp_path):
+    ini = tmp_path / "samson.ini"
+    ini.write_text("[recording]\nenabled = yes\n")
+    assert sr.load_settings(ini).upload_enabled is False
+
+
+def test_shipped_settings_upload_but_keep_the_pi_copy():
+    s = sr.load_settings(_PATH.parent / "samson.ini")
+    assert s.upload_enabled and not s.delete_after_upload
+    assert s.remote_folder == "IoT/pi5-node-01-samson"  # apart from the AudioMoth folder
+
+
+def test_rclone_copies_and_leaves_out_unfinished_files_and_tests():
+    cmd = sr.rclone_command(sr.Settings(output_dir=Path("/rec")))
+    assert cmd[:4] == ["rclone", "copy", "/rec", "gdrive:IoT/pi5-node-01-samson"]
+    joined = " ".join(cmd)
+    assert "--exclude *.part" in joined and "--exclude /tests/**" in joined
+    assert "--min-age" not in joined and "--bwlimit" not in joined
+
+
+def test_rclone_moves_only_when_asked():
+    cmd = sr.rclone_command(sr.Settings(delete_after_upload=True, bwlimit="1M"))
+    assert cmd[1] == "move" and "--min-age" in cmd and "--bwlimit" in cmd
+
+
+def test_counts_files_sent():
+    log = (
+        "2026/12/19 09:10:01 INFO  : 2026-12-19/samson_20261219_090000.flac: Copied (new)\n"
+        "2026/12/19 09:10:02 INFO  : 2026-12-19/samson_20261219_090500.flac: Moved (server-side)\n"
+        "2026/12/19 09:10:02 INFO  : There was nothing to transfer\n"
+    )
+    assert sr.count_transferred(log) == 2
+
+
+def test_state_fields_are_kept_together(tmp_path):
+    sr.set_paused(tmp_path, True)
+    sr.update_state(tmp_path, upload_last_ok="2026-12-19T09:00:00")
+    assert sr.is_paused(tmp_path) is True
+    assert sr.read_state(tmp_path)["upload_last_ok"] == "2026-12-19T09:00:00"
+
+
+def test_latest_recording_ignores_test_clips(tmp_path):
+    for rel in ("2026-12-18/samson_20261218_172206.flac",
+                "2026-12-19/samson_20261219_085500.flac",
+                "2026-12-19/samson_20261219_090000.flac.part",
+                "tests/samson_20261219_100000.flac"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x")
+    found = sr.recordings(sr.Settings(output_dir=tmp_path))
+    assert [p.name for p in found] == ["samson_20261218_172206.flac",
+                                       "samson_20261219_085500.flac"]

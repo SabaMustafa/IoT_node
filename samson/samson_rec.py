@@ -8,8 +8,11 @@ never touches its files:
   so the two never fight over a microphone.
 * Recordings go to their own folder (``output_dir``), outside iot-node's spool,
   so they are never uploaded to Drive, sent to Flask, or deleted by iot-node.
-* It never deletes anything. When its storage cap or the card's free-space
-  floor is reached, it stops saving until there is room again.
+* It never deletes anything unless you turn on ``delete_after_upload``. When
+  its storage cap or the card's free-space floor is reached, it stops saving
+  until there is room again.
+* It can copy its recordings to Google Drive with rclone, using the Drive
+  sign-in the Pi already has, into a folder of their own.
 
 Settings are in samson.ini next to this file. It is re-read before every
 recording, so an edit takes effect within one segment, with no restart.
@@ -20,10 +23,11 @@ Commands::
     python3 samson_rec.py test [SECONDS]  record a short clip now (default 10 s)
     python3 samson_rec.py pause           stop saving until 'resume'
     python3 samson_rec.py resume          go back to following the schedule
+    python3 samson_rec.py upload          copy recordings to Google Drive now
     python3 samson_rec.py devices         list the microphones the Pi can see
     python3 samson_rec.py run             the recording loop (the service runs this)
 
-Needs only Python 3 and ffmpeg (both already on the Pi).
+Needs only Python 3, ffmpeg and rclone (all already on the Pi).
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -64,6 +69,12 @@ class Settings:
     output_dir: Path = Path("/home/saba/SamsonRecordings")
     max_storage_gb: float = 10.0
     min_free_percent: float = 25.0
+    upload_enabled: bool = False
+    remote: str = "gdrive"
+    remote_folder: str = "IoT/pi5-node-01-samson"
+    upload_every_minutes: float = 60.0
+    delete_after_upload: bool = False
+    bwlimit: str = ""
 
     @property
     def extension(self) -> str:
@@ -104,9 +115,11 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
             return default
         return value
 
-    raw = get("recording", "enabled")
-    if raw is not None:
-        s.enabled = raw.lower() in ("yes", "true", "on", "1")
+    def yes(section: str, key: str, default: bool) -> bool:
+        raw = get(section, key)
+        return default if raw is None else raw.lower() in ("yes", "true", "on", "1")
+
+    s.enabled = yes("recording", "enabled", s.enabled)
     s.device = get("recording", "device") or s.device
     s.sample_rate = number("recording", "sample_rate", int, s.sample_rate, 8000, 48000)
     fmt = (get("recording", "format") or s.format).lower()
@@ -130,23 +143,50 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
     s.min_free_percent = number(
         "storage", "min_free_percent", float, s.min_free_percent, 5, 95
     )
+
+    s.upload_enabled = yes("upload", "enabled", s.upload_enabled)
+    s.remote = (get("upload", "remote") or s.remote).rstrip(":")
+    s.remote_folder = (get("upload", "folder") or s.remote_folder).strip("/")
+    s.upload_every_minutes = number(
+        "upload", "every_minutes", float, s.upload_every_minutes, 5, 1440
+    )
+    s.delete_after_upload = yes("upload", "delete_after_upload", s.delete_after_upload)
+    s.bwlimit = get("upload", "bwlimit") or ""
     return s
 
 
 # --------------------------------------------------------------------------- state
 
 
-def is_paused(output_dir: Path) -> bool:
+_state_lock = threading.Lock()
+
+
+def read_state(output_dir: Path) -> dict:
     try:
-        return bool(json.loads((output_dir / STATE_FILE).read_text()).get("paused"))
+        state = json.loads((output_dir / STATE_FILE).read_text())
+        return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
-        return False
+        return {}
+
+
+def update_state(output_dir: Path, **fields) -> None:
+    """Change some fields of the state file, keeping the others."""
+    with _state_lock:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        state = read_state(output_dir)
+        state.update(fields)
+        tmp = output_dir / (STATE_FILE + ".tmp")
+        tmp.write_text(json.dumps(state, indent=1))
+        tmp.replace(output_dir / STATE_FILE)
+
+
+def is_paused(output_dir: Path) -> bool:
+    return bool(read_state(output_dir).get("paused"))
 
 
 def set_paused(output_dir: Path, paused: bool) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / STATE_FILE).write_text(
-        json.dumps({"paused": paused, "changed": datetime.now().isoformat(timespec="seconds")})
+    update_state(
+        output_dir, paused=paused, changed=datetime.now().isoformat(timespec="seconds")
     )
 
 
@@ -306,6 +346,8 @@ def _on_stop(signum, _frame):
     _stopping = True
     if _current and _current.poll() is None:
         _current.send_signal(signal.SIGINT)  # ffmpeg finishes the file cleanly
+    if _upload_proc and _upload_proc.poll() is None:
+        _upload_proc.terminate()  # anything half-sent is sent again next time
 
 
 def run(config: Path) -> None:
@@ -314,6 +356,7 @@ def run(config: Path) -> None:
     last_reason: str | None = "starting"
     log.info("Samson recorder started (settings: %s)", config)
     keep_leftovers(load_settings(config).output_dir)
+    threading.Thread(target=upload_loop, args=(config,), daemon=True, name="upload").start()
     while not _stopping:
         s = load_settings(config)
         now = datetime.now()
@@ -347,6 +390,91 @@ def run(config: Path) -> None:
     log.info("Samson recorder stopped")
 
 
+# --------------------------------------------------------------------------- upload
+
+
+def rclone_command(s: Settings) -> list[str]:
+    """Mirror output_dir to Drive, one folder per day. 'copy' leaves the Pi's files;
+    'move' deletes each one only after Drive has it and its size and checksum match.
+    Files still being recorded (.part) and test clips are left out."""
+    cmd = [
+        "rclone", "move" if s.delete_after_upload else "copy",
+        str(s.output_dir), f"{s.remote}:{s.remote_folder}",
+        "--exclude", "*.part", "--exclude", STATE_FILE, "--exclude", STATE_FILE + ".tmp",
+        "--exclude", "/tests/**",
+        "--retries", "3", "--low-level-retries", "10",
+        "--contimeout", "60s", "--timeout", "300s",
+        "-v", "--stats", "0",
+    ]
+    if s.delete_after_upload:
+        cmd += ["--min-age", "1m"]
+    if s.bwlimit:
+        cmd += ["--bwlimit", s.bwlimit]
+    return cmd
+
+
+def count_transferred(rclone_log: str) -> int:
+    return sum(
+        1 for line in rclone_log.splitlines()
+        if re.search(r": (Copied|Moved)\b", line) and "INFO" in line
+    )
+
+
+_upload_proc: subprocess.Popen | None = None
+
+
+def upload_once(s: Settings) -> tuple[bool, str]:
+    """One pass. Returns (worked, a one-line summary), and records it in the state file."""
+    global _upload_proc
+    if not s.output_dir.exists():
+        return True, "nothing to upload yet"
+    started = datetime.now().isoformat(timespec="seconds")
+    try:
+        _upload_proc = subprocess.Popen(
+            rclone_command(s), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            start_new_session=True,
+        )
+        out, _ = _upload_proc.communicate(timeout=6 * 3600)
+        code = _upload_proc.returncode
+    except subprocess.TimeoutExpired:
+        _upload_proc.kill()
+        out, code = _upload_proc.communicate()[0] or "", -1
+        out += "\nrclone took longer than 6 hours"
+    except OSError as exc:
+        out, code = f"cannot run rclone: {exc}", -1
+    finally:
+        _upload_proc = None
+
+    n = count_transferred(out or "")
+    where = f"{s.remote}:{s.remote_folder}"
+    if code == 0:
+        verb = "moved" if s.delete_after_upload else "copied"
+        summary = f"{verb} {n} file(s) to {where}" if n else f"all files already on {where}"
+        update_state(s.output_dir, upload_last_ok=started, upload_last_result=summary,
+                     upload_last_error="")
+        return True, summary
+    errors = [ln for ln in (out or "").splitlines() if "ERROR" in ln or "Failed" in ln]
+    detail = (errors[-1] if errors else (out or "").strip()[-200:]).strip()[-240:]
+    summary = f"upload failed ({code}) after {n} file(s): {detail}"
+    update_state(s.output_dir, upload_last_try=started, upload_last_error=summary)
+    return False, summary
+
+
+def upload_loop(config: Path) -> None:
+    """Runs beside the recorder, so a slow upload never interrupts a recording."""
+    next_due = time.monotonic() + 120  # first pass two minutes after start
+    while not _stopping:
+        time.sleep(5)
+        if time.monotonic() < next_due:
+            continue
+        s = load_settings(config)
+        next_due = time.monotonic() + s.upload_every_minutes * 60
+        if not s.upload_enabled:
+            continue
+        ok, summary = upload_once(s)
+        (log.info if ok else log.warning)("drive: %s", summary)
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -368,7 +496,7 @@ def cmd_status(config: Path) -> int:
     reason = why_not_recording(
         s, now, paused=is_paused(s.output_dir), device=device, used_bytes=used, free_pct=free
     )
-    files = sorted(s.output_dir.rglob(f"samson_*.{s.extension}")) if s.output_dir.exists() else []
+    files = recordings(s)
     per_hour = estimate_mb_per_hour(s)
     print(f"settings:   {config}")
     print(f"microphone: {device.name + ' (' + device.alsa + ')' if device else 'NOT FOUND'}")
@@ -387,8 +515,44 @@ def cmd_status(config: Path) -> int:
     print(f"storage:    {s.output_dir} — {len(files)} file(s), {used / 1024**3:.2f} GB{cap}")
     print(f"card:       {free:.0f}% free (stops below {s.min_free_percent:g}%)")
     if files:
-        print(f"latest:     {files[-1].name}")
+        print(f"latest:     {files[-1].relative_to(s.output_dir)}")
+    print(f"drive:      {drive_text(s)}")
     return 0
+
+
+def recordings(s: Settings) -> list[Path]:
+    """Every saved recording (not test clips), oldest first by its start time."""
+    if not s.output_dir.exists():
+        return []
+    found = [
+        p for p in s.output_dir.glob("*/samson_*")
+        if p.parent.name != "tests" and not p.name.endswith(".part")
+    ]
+    return sorted(found, key=lambda p: p.name)
+
+
+def drive_text(s: Settings) -> str:
+    if not s.upload_enabled:
+        return "off (recordings stay on the Pi only)"
+    keep = "then deleted from the Pi" if s.delete_after_upload else "copies also kept on the Pi"
+    text = f"every {s.upload_every_minutes:g} min to {s.remote}:{s.remote_folder} ({keep})"
+    state = read_state(s.output_dir)
+    if state.get("upload_last_ok"):
+        result = state.get("upload_last_result", "")
+        text += f"\n            last upload {state['upload_last_ok']}: {result}"
+    if state.get("upload_last_error"):
+        text += f"\n            PROBLEM: {state['upload_last_error']}"
+    if not state.get("upload_last_ok") and not state.get("upload_last_error"):
+        text += "\n            no upload yet"
+    return text
+
+
+def cmd_upload(config: Path) -> int:
+    s = load_settings(config)
+    print(f"uploading {s.output_dir} to {s.remote}:{s.remote_folder} ...")
+    ok, summary = upload_once(s)
+    print(summary)
+    return 0 if ok else 1
 
 
 def service_state() -> str:
@@ -473,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("pause")
     sub.add_parser("resume")
     sub.add_parser("devices")
+    sub.add_parser("upload")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
@@ -485,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_test(args.config, max(1, min(args.seconds, 600)))
     if args.command in ("pause", "resume"):
         return cmd_pause(args.config, args.command == "pause")
+    if args.command == "upload":
+        return cmd_upload(args.config)
     return cmd_devices()
 
 
