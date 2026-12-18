@@ -375,13 +375,29 @@ def cmd_status(config: Path) -> int:
     print(f"format:     {s.sample_rate} Hz mono {s.format.upper()}, "
           f"{s.segment_minutes:g}-minute files (about {per_hour:.0f} MB per hour)")
     print(f"schedule:   {_schedule_text(s.hours)}")
-    print(f"now:        {'RECORDING' if reason is None else 'not recording: ' + reason}")
+    service = service_state()
+    print(f"service:    {service}")
+    if reason is not None:
+        print(f"now:        not recording: {reason}")
+    elif service == "running":
+        print("now:        RECORDING")
+    else:
+        print("now:        would record now, but the service is not running")
     cap = f" of {s.max_storage_gb:g} GB cap" if s.max_storage_gb else " (no cap)"
     print(f"storage:    {s.output_dir} — {len(files)} file(s), {used / 1024**3:.2f} GB{cap}")
     print(f"card:       {free:.0f}% free (stops below {s.min_free_percent:g}%)")
     if files:
         print(f"latest:     {files[-1].name}")
     return 0
+
+
+def service_state() -> str:
+    try:
+        out = subprocess.run(["systemctl", "is-active", "samson-recorder"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return "running" if out == "active" else f"not running ({out or 'not installed'})"
 
 
 def estimate_mb_per_hour(s: Settings) -> float:
